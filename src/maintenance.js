@@ -91,15 +91,15 @@ export function createMaintenance({ root, configuration, getState, replaceState,
       const sources = { 'state.json': statePath };
       for (const hash of new Set(refs(state.manifest))) sources[`blobs/${hash}`] = { file: path.join(root, 'blobs', hash), hash };
       const result = await repository.snapshot(sources, { metadata: { workspaceId: state.manifest.workspaceId, revision: state.manifest.revision } });
-      const rotation = await repository.prune({ dryRun: false });
+      const rotation = await repository.prune({ dryRun: false, verifiedSnapshotId: result.id });
       if (rotation.overCapacity) throw new Error('backup_capacity_exceeded: latest or pinned backups exceed limit');
       return { ...result, rotation };
     } finally { await rm(staging, { recursive: true, force: true }); }
   }
-  async function cleanup(dryRun = true) {
+  async function cleanup(dryRun = true, { skipBackup = false } = {}) {
     const i = await inventory();
     // Verify a current recovery point BEFORE removing history or blobs.
-    if (!dryRun) await backup();
+    if (!dryRun && !skipBackup) await backup();
     const result = { dryRun, manifests: i.removed.length, blobs: i.candidates.length,
       uploads: i.staleUploads.length,
       receipts: i.expiredReceipts.length, reclaimableBytes: i.candidates.reduce((n, f) => n + f.size, 0) };
@@ -122,10 +122,10 @@ export function createMaintenance({ root, configuration, getState, replaceState,
     result.upgrade = await pruneUpgrades(configuration?.backup?.upgrade?.directory ?? root + '-upgrades', policy.backup.upgrade, { dryRun });
     return result;
   }
-  async function run(action, dryRun = true) {
+  async function run(action, dryRun = true, options = {}) {
     await ready;
     try {
-      const result = action === 'status' ? await status() : action === 'cleanup' ? await cleanup(dryRun) :
+      const result = action === 'status' ? await status() : action === 'cleanup' ? await cleanup(dryRun, options) :
         action === 'backup' ? dryRun ? { dryRun, ...(await repository.status()) } : await backup() :
         (() => { throw new Error('Invalid maintenance action'); })();
       if (action !== 'status' && !dryRun) {
@@ -150,5 +150,14 @@ export function createMaintenance({ root, configuration, getState, replaceState,
         now.toTimeString().slice(0, 5) >= policy.backup.schedule) return 'backup';
     return null;
   }
-  return { run, due, repository, policy, ready };
+  async function backupNow() {
+    await ready;
+    try { return await backup(); }
+    catch (e) {
+      last = { at: Date.now(), action: 'backup', ok: false, error: e.message };
+      await atomicMetadata(stateFile, { lastGc, lastBackupDay, last });
+      throw e;
+    }
+  }
+  return { run, due, backupNow, repository, policy, ready };
 }

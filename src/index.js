@@ -4,13 +4,14 @@ import http from 'node:http';
 import path from 'node:path';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readFile, rename, open, stat, unlink, rmdir, utimes } from 'node:fs/promises';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { getSystemErrorMap } from 'node:util';
 import { createPageHandler } from './pages.js';
 import { byteRange, createUploadHandler } from './uploads.js';
 import { createMaintenance } from './maintenance.js';
+import { retryWinTransient } from './backup.js';
 export { BackupRepository, lifecyclePolicy, lifecycleDefaults } from './backup.js';
 export { lifecycleCli } from './admin.js';
 export { pruneUpgrades, verifyUpgrade, prepareUpgrade } from './upgrade.js';
@@ -40,12 +41,12 @@ async function syncDirectory(target) {
 async function atomicJson(target, value) {
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
-    const handle = await open(temporary, 'wx');
+    const handle = await open(temporary, 'wx', 0o600);
     try {
       await handle.writeFile(JSON.stringify(value));
       await handle.sync();
     } finally { await handle.close(); }
-    await rename(temporary, target);
+    await retryWinTransient(() => rename(temporary, target));
     await syncDirectory(path.dirname(target));
   } finally {
     await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -157,8 +158,8 @@ export async function createFileSyncServer(options) {
   };
 
   root = path.resolve(root);
-  await mkdir(path.join(root, 'blobs'), { recursive: true });
-  await mkdir(path.join(root, 'history'), { recursive: true });
+  await mkdir(path.join(root, 'blobs'), { recursive: true, mode: 0o700 });
+  await mkdir(path.join(root, 'history'), { recursive: true, mode: 0o700 });
   const release = await acquireLock(root);
   const statePath = path.join(root, 'state.json');
   let state;
@@ -219,19 +220,50 @@ export async function createFileSyncServer(options) {
     await maintenance?.ready;
   } catch (e) { await release(); throw e; }
   const runMaintenance = (action, dryRun = true) => {
-    const pending = commits.then(async () => {
-      if (storageFailed || closing) throw new Error('Server is unavailable for maintenance');
-      if (!maintenance) throw new Error('Lifecycle management is not configured');
-      maintenanceActive = true;
-      const snapshotPins = pages.references();
-      for (const hash of snapshotPins) pin(hash);
-      try { return options.maintenanceActions?.[action] ? await options.maintenanceActions[action](dryRun) : await maintenance.run(action, dryRun); }
-      finally { for (const hash of snapshotPins) unpin(hash); maintenanceActive = false; }
-    });
-    commits = pending.catch(() => {});
-    return pending;
+    if (action === 'backup' && !options.maintenanceActions?.[action]) {
+      return (async () => {
+        if (storageFailed || closing) throw new Error('Server is unavailable for maintenance');
+        if (!maintenance) throw new Error('Lifecycle management is not configured');
+        const pinned = Object.values(state.manifest.files).filter(f => f.hash).map(f => f.hash);
+        for (const hash of pinned) pin(hash);
+        try { return await maintenance.run('backup', dryRun); }
+        finally { for (const hash of pinned) unpin(hash); }
+      })();
+    }
+    const runExclusive = async (preBackedUp = false) => {
+      const pending = commits.then(async () => {
+        if (storageFailed || closing) throw new Error('Server is unavailable for maintenance');
+        if (!maintenance) throw new Error('Lifecycle management is not configured');
+        maintenanceActive = true;
+        const snapshotPins = pages.references();
+        for (const hash of snapshotPins) pin(hash);
+        try {
+          if (options.maintenanceActions?.[action]) return await options.maintenanceActions[action](dryRun);
+          return await maintenance.run(action, dryRun, { skipBackup: preBackedUp });
+        } finally { for (const hash of snapshotPins) unpin(hash); maintenanceActive = false; }
+      });
+      commits = pending.catch(() => {});
+      return pending;
+    };
+    if (action === 'cleanup' && !dryRun && !options.maintenanceActions?.[action]) {
+      return (async () => {
+        if (storageFailed || closing) throw new Error('Server is unavailable for maintenance');
+        if (!maintenance) throw new Error('Lifecycle management is not configured');
+        const pinned = Object.values(state.manifest.files).filter(f => f.hash).map(f => f.hash);
+        for (const hash of pinned) pin(hash);
+        try { await maintenance.backupNow(); }
+        finally { for (const hash of pinned) unpin(hash); }
+        return await runExclusive(true);
+      })();
+    }
+    return runExclusive(false);
   };
-  const expectedToken = Buffer.from(`Bearer ${token}`);
+  const tokenHmacKey = randomBytes(32);
+  const expectedTokenDigest = createHmac('sha256', tokenHmacKey).update(`Bearer ${token}`).digest();
+  const touchBlob = async blobPath => {
+    try { await retryWinTransient(() => utimes(blobPath, new Date(), new Date())); }
+    catch (error) { if (error.code !== 'ENOENT') reportError(error); }
+  };
   const json = (response, status, body) => {
     if (response.destroyed) return;
     response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -245,8 +277,8 @@ export async function createFileSyncServer(options) {
 
   const handleRequest = async (request, response) => {
     try {
-      const auth = Buffer.from(request.headers.authorization ?? '');
-      if (auth.length !== expectedToken.length || !timingSafeEqual(auth, expectedToken)) {
+      const authDigest = createHmac('sha256', tokenHmacKey).update(request.headers.authorization ?? '').digest();
+      if (!timingSafeEqual(authDigest, expectedTokenDigest)) {
         json(response, 401, { error: 'unauthorized' });
         return;
       }
@@ -264,10 +296,20 @@ export async function createFileSyncServer(options) {
       if (url.pathname === `${routePrefix}/maintenance` && maintenance) {
         if (request.method === 'GET') { json(response, 200, await runMaintenance('status')); return; }
         if (request.method === 'POST') {
-          const chunks = []; let length = 0;
-          for await (const c of request) { length += c.length; if (length <= 4096) chunks.push(c); }
+          const chunks = []; let length = 0; let oversized = false;
+          for await (const c of request) {
+            length += c.length;
+            if (length > 4096) { oversized = true; break; }
+            chunks.push(c);
+          }
+          if (oversized) {
+            response.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+            response.end(JSON.stringify({ error: 'request_too_large' }));
+            request.destroy();
+            return;
+          }
           let body;
-          try { body = length <= 4096 ? JSON.parse(Buffer.concat(chunks)) : null; } catch { body = null; }
+          try { body = JSON.parse(Buffer.concat(chunks)); } catch { body = null; }
           if (!body || !['cleanup', 'backup', ...Object.keys(options.maintenanceActions ?? {})].includes(body.action) || typeof body.dryRun !== 'boolean') {
             json(response, 400, { error: 'invalid_maintenance_request' }); return;
           }
@@ -302,7 +344,7 @@ export async function createFileSyncServer(options) {
       const uploadHash = url.pathname.startsWith(uploadPrefix) ? url.pathname.slice(uploadPrefix.length) : '';
       if (hashPattern.test(uploadHash) && ['GET', 'PUT'].includes(request.method)) {
         await uploads(request, response, uploadHash, json);
-        await utimes(path.join(root, 'blobs', uploadHash), new Date(), new Date()).catch(e => { if (e.code !== 'ENOENT') throw e; });
+        await touchBlob(path.join(root, 'blobs', uploadHash));
         return;
       }
       const blobPrefix = `${routePrefix}/blobs/`;
@@ -339,20 +381,25 @@ export async function createFileSyncServer(options) {
           let oversized = false;
           const hash = createHash('sha256');
           try {
-            await pipeline(request, new Transform({
+            const writer = createWriteStream(temporary, { flags: 'wx', mode: 0o600 });
+            const limiter = new Transform({
               transform(chunk, encoding, callback) {
                 bytes += chunk.length;
                 if (bytes > maxBlobBytes) {
                   oversized = true;
-                  callback(null);
+                  callback(Object.assign(new Error('blob_too_large'), { code: 'MOJIAN_OVERSIZED' }));
                   return;
                 }
                 hash.update(chunk);
                 callback(null, chunk);
               },
-            }), createWriteStream(temporary, { flags: 'wx' }));
+            });
+            try { await pipeline(request, limiter, writer); }
+            catch (error) { if (!oversized) throw error; }
             if (oversized) {
-              json(response, 413, { error: 'blob_too_large' });
+              response.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+              response.end(JSON.stringify({ error: 'blob_too_large' }));
+              request.destroy();
               return;
             }
             if (hash.digest('hex') !== blobHash) {
@@ -361,13 +408,13 @@ export async function createFileSyncServer(options) {
             }
             const handle = await open(temporary, 'r+');
             try { await handle.sync(); } finally { await handle.close(); }
-            try { await rename(temporary, blobPath); }
+            try { await retryWinTransient(() => rename(temporary, blobPath)); }
             catch (error) {
               if (error.code !== 'EEXIST' && error.code !== 'EPERM') throw error;
               await stat(blobPath);
             }
             await syncDirectory(path.dirname(blobPath));
-            await utimes(blobPath, new Date(), new Date());
+            await touchBlob(blobPath);
             json(response, 200, { hash: blobHash });
           } finally {
             await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -378,12 +425,16 @@ export async function createFileSyncServer(options) {
       if (url.pathname === `${routePrefix}/commit` && request.method === 'POST') {
         const chunks = [];
         let bytes = 0;
+        let oversized = false;
         for await (const chunk of request) {
           bytes += chunk.length;
-          if (bytes <= maxCommitBytes) chunks.push(chunk);
+          if (bytes > maxCommitBytes) { oversized = true; break; }
+          chunks.push(chunk);
         }
-        if (bytes > maxCommitBytes) {
-          json(response, 413, { error: 'request_too_large' });
+        if (oversized) {
+          response.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+          response.end(JSON.stringify({ error: 'request_too_large' }));
+          request.destroy();
           return;
         }
         let body;
@@ -504,6 +555,7 @@ export async function createFileSyncServer(options) {
   });
   server.requestTimeout = 10 * 60 * 1000;
   server.headersTimeout = 30000;
+  server.on('connection', socket => socket.setKeepAlive(true, 30000));
 
   if (maintenance) {
     maintenanceTimer = setInterval(async () => {

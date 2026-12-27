@@ -40,12 +40,23 @@ export function lifecyclePolicy(value = {}) {
   return p;
 }
 
+const winLockCodes = new Set(['EPERM', 'EACCES', 'EBUSY']);
+export async function retryWinTransient(action, attempts = 6) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await action(); }
+    catch (error) {
+      if (process.platform !== 'win32' || !winLockCodes.has(error?.code) || attempt >= attempts) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20 * (1 << attempt)));
+    }
+  }
+}
+
 export async function atomicMetadata(file, value) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     const f = await open(tmp, 'wx', 0o600);
     try { await f.writeFile(JSON.stringify(value)); await f.sync(); } finally { await f.close(); }
-    await rename(tmp, file);
+    await retryWinTransient(() => rename(tmp, file));
     if (process.platform !== 'win32') {
       const dir = await open(path.dirname(file), 'r');
       try { await dir.sync(); } finally { await dir.close(); }
@@ -108,7 +119,8 @@ export class BackupRepository {
         catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
         await unlink(file); lock = await open(file, 'wx', 0o600);
       }
-      await lock.writeFile(String(process.pid));
+      try { await lock.writeFile(String(process.pid)); }
+      catch (error) { await lock.close().catch(() => {}); await unlink(file).catch(() => {}); throw error; }
     } finally { await rmdir(claim); }
     try { return await action(); }
     finally { await lock.close(); await unlink(file); }
@@ -122,11 +134,14 @@ export class BackupRepository {
     }
     return result.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
   }
-  async verify(snapshot, destination) {
+  async verify(snapshot, destination, verifiedObjects = null) {
     checkSnapshot(snapshot);
     for (const [name, f] of Object.entries(snapshot.files)) {
-      const source = path.join(this.root, 'objects', objectName(f));
-      if (!(await lstat(source)).isFile() || (await lstat(source)).isSymbolicLink()) throw new Error('Invalid backup object');
+      const key = objectName(f);
+      if (!destination && verifiedObjects?.has(key)) continue;
+      const source = path.join(this.root, 'objects', key);
+      const info = await lstat(source);
+      if (!info.isFile() || info.isSymbolicLink()) throw new Error('Invalid backup object');
       const hash = createHash('sha256'); let size = 0;
       let output = new Writable({ write(chunk, _, cb) { cb(); } });
       if (destination) {
@@ -137,6 +152,7 @@ export class BackupRepository {
       const meter = new Transform({ transform(chunk, _, cb) { hash.update(chunk); size += chunk.length; cb(null, chunk); } });
       await pipeline(createReadStream(source), ...(f.compressed ? [createGunzip()] : []), meter, output);
       if (size !== f.size || hash.digest('hex') !== f.hash) throw new Error('Backup integrity verification failed');
+      verifiedObjects?.add(key);
     }
     return true;
   }
@@ -164,7 +180,7 @@ export class BackupRepository {
           const f = { hash: hash.digest('hex'), size, compressed: this.policy.compression };
           if (typeof input === 'object' && input.hash !== f.hash) throw new Error('Immutable source digest mismatch');
           const target = path.join(this.root, 'objects', objectName(f));
-          try { await stat(target); } catch (e) { if (e.code !== 'ENOENT') throw e; await rename(temporary, target); }
+          try { await stat(target); } catch (e) { if (e.code !== 'ENOENT') throw e; await retryWinTransient(() => rename(temporary, target)); }
           files[name] = f;
         } finally { await unlink(temporary).catch(e => { if (e.code !== 'ENOENT') throw e; }); }
       }
@@ -225,15 +241,19 @@ export class BackupRepository {
       bytes: p.bytes, reclaimableBytes: p.reclaimableBytes, overCapacity: p.overCapacity,
       latest: p.snapshots[0]?.id ?? null };
   }
-  async prune({ dryRun = true, now = Date.now() } = {}) {
+  async prune({ dryRun = true, now = Date.now(), verifiedSnapshotId = null } = {}) {
     const action = async () => {
       const p = await this.plan(now);
       if (p.snapshots.length) {
-        for (const s of p.snapshots) if (p.keep.has(s.id)) await this.verify(s);
+        if (!(!dryRun && verifiedSnapshotId && p.snapshots[0]?.id === verifiedSnapshotId &&
+            !p.removeSnapshots.length && !p.removeObjects.length)) {
+          const verifiedObjects = new Set();
+          for (const s of p.snapshots) if (p.keep.has(s.id)) await this.verify(s, undefined, verifiedObjects);
+        }
       } else if (p.removeObjects.length) throw new Error('No verified recovery point; orphan pruning refused');
       if (!dryRun) {
-        for (const s of p.removeSnapshots) await unlink(path.join(this.root, 'snapshots', s.id + '.json'));
-        for (const f of p.removeObjects) await unlink(f.file);
+        for (const s of p.removeSnapshots) await retryWinTransient(() => unlink(path.join(this.root, 'snapshots', s.id + '.json')));
+        for (const f of p.removeObjects) await retryWinTransient(() => unlink(f.file));
       }
       return { dryRun, removeSnapshots: p.removeSnapshots.map(s => s.id), objects: p.removeObjects.length,
         reclaimableBytes: p.reclaimableBytes, retainedBytes: p.retainedBytes, overCapacity: p.overCapacity };

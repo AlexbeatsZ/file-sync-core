@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { retryWinTransient } from './backup.js';
 
 const maxChunkBytes = 8 * 1024 * 1024;
 const maxActiveUploads = 8;
+const chunkIdleTimeoutMs = 45 * 1000;
 const contentRange = /^bytes (0|[1-9][0-9]*)-(0|[1-9][0-9]*)\/([1-9][0-9]*)$/;
 
 async function sizeIfPresent(filename) {
@@ -83,7 +85,7 @@ export function createUploadHandler(root, maxBlobBytes, atomicJson, syncDirector
         }
         const handle = await open(part, 'r+');
         try { await handle.sync(); } finally { await handle.close(); }
-        try { await rename(part, published); }
+        try { await retryWinTransient(() => rename(part, published)); }
         catch (error) {
           if (!['EEXIST', 'EPERM'].includes(error.code) || await sizeIfPresent(published) !== total) throw error;
           await discard(part);
@@ -104,25 +106,43 @@ export function createUploadHandler(root, maxBlobBytes, atomicJson, syncDirector
 
       const data = Buffer.allocUnsafe(length);
       let count = 0;
-      for await (const chunk of request) {
-        if (count + chunk.length > length) {
-          // Drain the remaining body and reject it without publishing any bytes.
-          count = length + 1;
-          continue;
+      let oversized = false;
+      let idleTimer;
+      const resetIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => request.destroy(new Error('upload_idle_timeout')), chunkIdleTimeoutMs);
+        idleTimer.unref?.();
+      };
+      resetIdle();
+      try {
+        for await (const chunk of request) {
+          resetIdle();
+          if (count + chunk.length > length) {
+            oversized = true;
+            break;
+          }
+          chunk.copy(data, count);
+          count += chunk.length;
         }
-        chunk.copy(data, count);
-        count += chunk.length;
+      } finally { clearTimeout(idleTimer); }
+      if (oversized) {
+        if (!response.destroyed) {
+          response.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+          response.end(JSON.stringify({ error: 'invalid_chunk_length' }));
+        }
+        request.destroy();
+        return;
       }
       if (count !== length) return json(response, 400, { error: 'invalid_chunk_length' });
 
       if (total === undefined) {
         total = requestedTotal;
-        await mkdir(directory, { recursive: true });
+        await mkdir(directory, { recursive: true, mode: 0o700 });
         await syncDirectory(root);
         await atomicJson(meta, total);
       }
 
-      const handle = await open(part, 'a');
+      const handle = await open(part, 'a', 0o600);
       try {
         await handle.writeFile(data);
         await handle.sync();
